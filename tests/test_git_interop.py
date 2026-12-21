@@ -134,5 +134,26 @@ class TestSystemGitInterop(unittest.TestCase):
             self.assertEqual((root / "hello.txt").read_text(encoding="utf-8"), "from system git\n")
 
 
+    def test_non_ascii_filename_and_annotated_blob_tag_pass_git_fsck_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "utf8_blob_tag"
+            repo = GitRepository.init(root)
+            (root / "caf\u00e9.txt").write_text("bonjour\n", encoding="utf-8")
+            blob_sha = repo.hash_object(root / "caf\u00e9.txt", write=True)
+            repo.add(["caf\u00e9.txt"])
+            repo.commit(
+                "Add UTF-8 file",
+                author="Alice <alice@example.com> 1700000100 +0000",
+                committer="Alice <alice@example.com> 1700000100 +0000",
+            )
+            repo.create_tag("blob-v1", target=blob_sha, annotated=True, message="Tag directly on blob")
+
+            fsck = self._git(root, "fsck", "--full", "--strict")
+            self.assertEqual(fsck.returncode, 0, msg=fsck.stdout + fsck.stderr)
+            self.assertEqual(repo.resolve_ref("blob-v1"), blob_sha)
+            status = self._git(root, "status", "--porcelain")
+            self.assertEqual(status.stdout.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

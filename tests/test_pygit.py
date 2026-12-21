@@ -439,5 +439,104 @@ class TestGitRepositoryWorkflowAndGuards(unittest.TestCase):
             self.assertIn("error:", proc.stderr)
 
 
+    def test_symlink_escape_prefix_collisions_v3_flags_dup_tree_and_ref_isolation(self) -> None:
+        # DIRC v3 extended flag bit (0x4000) must be cleared when re-serializing to DIRC v2
+        import hashlib as _hl
+        import struct as _st
+
+        name = b"a.txt"
+        sha = bytes.fromhex("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        hdr = _st.pack(">4sII", b"DIRC", 3, 1)
+        fixed = _st.pack(">IIIIIIIIII20sH", 0, 0, 0, 0, 0, 0, 0o100644, 0, 0, 0, sha, 0x4000 | len(name))
+        raw_entry = fixed + b"\x00\x00" + name + b"\x00"
+        pad = (8 - (len(raw_entry) % 8)) % 8
+        body = hdr + raw_entry + (b"\x00" * pad)
+        idx_v3 = GitIndex.from_bytes(body + _hl.sha1(body).digest())
+        out_v2 = idx_v3.to_bytes()
+        v2_flags = _st.unpack_from(">H", out_v2, 12 + 60)[0]
+        self.assertEqual(v2_flags & 0x4000, 0)
+
+        # TreeObject rejects duplicate entry names on both encode and decode
+        dup_tree = TreeObject(
+            entries=[
+                TreeEntry("100644", "dup.txt", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+                TreeEntry("100644", "dup.txt", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            ]
+        )
+        with self.assertRaises(ValueError):
+            dup_tree.to_bytes()
+        dup_wire = b"100644 dup.txt\x00" + sha + b"100644 dup.txt\x00" + sha
+        with self.assertRaises(ValueError):
+            TreeObject.from_bytes(dup_wire)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            secret = base / "outside.txt"
+            secret.write_text("SECRET\n", encoding="utf-8")
+
+            # Symlinks inside subdirectories escaping worktree or pointing to .git/config must be blocked
+            r1_dir = base / "r1"
+            r1 = GitRepository.init(r1_dir)
+            (r1_dir / "sub").mkdir()
+            (r1_dir / "sub" / "leak.txt").symlink_to(secret)
+            with self.assertRaises(ValueError):
+                r1.add(["."])
+            self.assertEqual(r1.status().untracked, [])
+
+            (r1_dir / "sub" / "leak.txt").unlink()
+            (r1_dir / "sub" / "cfg.txt").symlink_to(r1_dir / ".git" / "config")
+            with self.assertRaises(ValueError):
+                r1.add(["."])
+            self.assertEqual(r1.status().untracked, [])
+
+            # Untracked file/directory prefix collisions blocked cleanly without deleting tracked files
+            r2_dir = base / "r2"
+            r2 = GitRepository.init(r2_dir)
+            (r2_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+            r2.add(["keep.txt"])
+            r2.commit("base")
+
+            r2.checkout("dir-branch", create_branch=True)
+            (r2_dir / "foo").mkdir()
+            (r2_dir / "foo" / "bar.txt").write_text("nested\n", encoding="utf-8")
+            r2.add(["foo/bar.txt"])
+            r2.commit("add foo/bar.txt")
+
+            r2.checkout("main")
+            (r2_dir / "foo").write_text("untracked file\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                r2.checkout("dir-branch")
+            self.assertTrue((r2_dir / "keep.txt").is_file())
+            self.assertTrue((r2_dir / "foo").is_file())
+            # Force checkout clears colliding untracked file and materializes foo/bar.txt
+            r2.checkout("dir-branch", force=True)
+            self.assertTrue((r2_dir / "foo" / "bar.txt").is_file())
+
+            # Reverse collision: untracked file inside foo/ colliding with tracked file foo
+            r2.checkout("main")
+            r2.checkout("file-branch", create_branch=True)
+            (r2_dir / "foo").write_text("tracked file\n", encoding="utf-8")
+            r2.add(["foo"])
+            r2.commit("add tracked file foo")
+            r2.checkout("main")
+            (r2_dir / "foo").mkdir()
+            (r2_dir / "foo" / "u.txt").write_text("untracked\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                r2.checkout("file-branch")
+            self.assertTrue((r2_dir / "foo" / "u.txt").is_file())
+            r2.checkout("file-branch", force=True)
+            self.assertTrue((r2_dir / "foo").is_file())
+
+            # checkout("sub/../main") must be rejected and not corrupt HEAD
+            with self.assertRaises(ValueError):
+                r2.checkout("sub/../main")
+            self.assertEqual((r2_dir / ".git" / "HEAD").read_text(encoding="utf-8").strip(), "ref: refs/heads/file-branch")
+
+            # resolve_ref("config") must never read or leak .git/config contents
+            with self.assertRaises(ValueError) as ctx_err:
+                r2.resolve_ref("config")
+            self.assertNotIn("repositoryformatversion", str(ctx_err.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

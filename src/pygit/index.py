@@ -104,7 +104,7 @@ class GitIndex:
             if not is_valid_sha1(entry.sha1):
                 raise ValueError(f"Invalid SHA-1 in index entry: {entry.sha1!r}")
             name_bytes = norm.encode("utf-8")
-            flags = min(len(name_bytes), 0x0FFF) | (entry.flags & 0xF000)
+            flags = min(len(name_bytes), 0x0FFF) | (entry.flags & 0xB000)
             fixed = ENTRY_HEADER_STRUCT.pack(
                 entry.ctime_s & 0xFFFFFFFF,
                 entry.ctime_ns & 0xFFFFFFFF,

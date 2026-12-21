@@ -56,7 +56,11 @@ class TreeObject:
     def to_bytes(self) -> bytes:
         ordered = sorted(self.entries, key=lambda e: e.sort_key())
         chunks: List[bytes] = []
+        seen_names = set()
         for entry in ordered:
+            if entry.name in seen_names:
+                raise ValueError(f"Duplicate tree entry name: {entry.name!r}")
+            seen_names.add(entry.name)
             if entry.mode not in VALID_TREE_MODES:
                 raise ValueError(f"Invalid tree entry mode: {entry.mode!r}")
             _validate_tree_entry_name(entry.name)
@@ -70,6 +74,7 @@ class TreeObject:
     @classmethod
     def from_bytes(cls, data: bytes) -> "TreeObject":
         entries: List[TreeEntry] = []
+        seen_names = set()
         pos = 0
         total = len(data)
         while pos < total:
@@ -90,6 +95,9 @@ class TreeObject:
             except UnicodeDecodeError as exc:
                 raise ValueError("Malformed tree entry: invalid UTF-8 name") from exc
             _validate_tree_entry_name(name)
+            if name in seen_names:
+                raise ValueError(f"Duplicate tree entry name: {name!r}")
+            seen_names.add(name)
             sha1 = data[nul + 1 : nul + 21].hex()
             entries.append(TreeEntry(mode=mode, name=name, sha1=sha1))
             pos = nul + 21
