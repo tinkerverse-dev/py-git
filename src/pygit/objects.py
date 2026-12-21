@@ -3,7 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Tuple
+
+from .object_store import is_valid_sha1
+
+VALID_TREE_MODES = frozenset({"40000", "040000", "100644", "100755", "120000", "160000"})
+
+
+def _validate_tree_entry_name(name: str) -> None:
+    if not name or name in {".", "..", ".git"}:
+        raise ValueError(f"Invalid tree entry name: {name!r}")
+    if "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError(f"Tree entry name contains forbidden separator: {name!r}")
 
 
 @dataclass(frozen=True)
@@ -31,7 +42,7 @@ class TreeEntry:
 
     def sort_key(self) -> bytes:
         # Git sorts directory entries as if their name ends with '/'
-        suffix = b"/" if self.mode == "40000" else b""
+        suffix = b"/" if self.mode in {"40000", "040000"} else b""
         return self.name.encode("utf-8") + suffix
 
 
@@ -46,7 +57,11 @@ class TreeObject:
         ordered = sorted(self.entries, key=lambda e: e.sort_key())
         chunks: List[bytes] = []
         for entry in ordered:
-            # Strip any accidental leading zeros on directory mode so git fsck accepts it
+            if entry.mode not in VALID_TREE_MODES:
+                raise ValueError(f"Invalid tree entry mode: {entry.mode!r}")
+            _validate_tree_entry_name(entry.name)
+            if not is_valid_sha1(entry.sha1):
+                raise ValueError(f"Invalid SHA-1 in tree entry {entry.name!r}: {entry.sha1!r}")
             mode_str = "40000" if entry.mode in {"040000", "40000"} else entry.mode
             header = f"{mode_str} {entry.name}\0".encode("utf-8")
             chunks.append(header + bytes.fromhex(entry.sha1))
@@ -61,11 +76,20 @@ class TreeObject:
             space = data.find(b" ", pos)
             if space < 0:
                 raise ValueError("Malformed tree entry: missing space after mode")
-            mode = data[pos:space].decode("ascii")
+            try:
+                mode = data[pos:space].decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Malformed tree entry: non-ASCII mode") from exc
+            if mode not in VALID_TREE_MODES:
+                raise ValueError(f"Malformed tree entry: invalid mode {mode!r}")
             nul = data.find(b"\x00", space + 1)
             if nul < 0 or nul + 21 > total:
                 raise ValueError("Malformed tree entry: truncated name or SHA-1")
-            name = data[space + 1 : nul].decode("utf-8")
+            try:
+                name = data[space + 1 : nul].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Malformed tree entry: invalid UTF-8 name") from exc
+            _validate_tree_entry_name(name)
             sha1 = data[nul + 1 : nul + 21].hex()
             entries.append(TreeEntry(mode=mode, name=name, sha1=sha1))
             pos = nul + 21
@@ -120,9 +144,14 @@ class CommitObject:
     obj_type: str = "commit"
 
     def to_bytes(self) -> bytes:
-        headers: List[Tuple[str, str]] = [("tree", self.tree)]
+        if not is_valid_sha1(self.tree):
+            raise ValueError(f"Invalid commit tree SHA-1: {self.tree!r}")
         for parent in self.parents:
-            headers.append(("parent", parent))
+            if not is_valid_sha1(parent):
+                raise ValueError(f"Invalid commit parent SHA-1: {parent!r}")
+        headers: List[Tuple[str, str]] = [("tree", self.tree.lower())]
+        for parent in self.parents:
+            headers.append(("parent", parent.lower()))
         headers.append(("author", self.author))
         headers.append(("committer", self.committer))
         msg = self.message if self.message.endswith("\n") else self.message + "\n"
@@ -144,9 +173,14 @@ class CommitObject:
                 author = value
             elif key == "committer":
                 committer = value
+        if not is_valid_sha1(tree):
+            raise ValueError(f"Malformed commit object: invalid tree SHA-1 {tree!r}")
+        for parent in parents:
+            if not is_valid_sha1(parent):
+                raise ValueError(f"Malformed commit object: invalid parent SHA-1 {parent!r}")
         return cls(
-            tree=tree,
-            parents=parents,
+            tree=tree.lower(),
+            parents=[p.lower() for p in parents],
             author=author,
             committer=committer,
             message=body,
@@ -165,8 +199,12 @@ class TagObject:
     obj_type: str = "tag"
 
     def to_bytes(self) -> bytes:
+        if not is_valid_sha1(self.object_sha):
+            raise ValueError(f"Invalid tag target SHA-1: {self.object_sha!r}")
+        if not self.tag_name:
+            raise ValueError("Tag name must be non-empty")
         headers = [
-            ("object", self.object_sha),
+            ("object", self.object_sha.lower()),
             ("type", self.target_type),
             ("tag", self.tag_name),
             ("tagger", self.tagger),
@@ -178,10 +216,16 @@ class TagObject:
     def from_bytes(cls, data: bytes) -> "TagObject":
         headers, body = parse_header_and_body(data)
         fields = dict(headers)
+        object_sha = fields.get("object", "")
+        tag_name = fields.get("tag", "")
+        if not is_valid_sha1(object_sha):
+            raise ValueError(f"Malformed tag object: invalid object SHA-1 {object_sha!r}")
+        if not tag_name:
+            raise ValueError("Malformed tag object: missing tag name")
         return cls(
-            object_sha=fields.get("object", ""),
+            object_sha=object_sha.lower(),
             target_type=fields.get("type", "commit"),
-            tag_name=fields.get("tag", ""),
+            tag_name=tag_name,
             tagger=fields.get("tagger", ""),
             message=body,
         )

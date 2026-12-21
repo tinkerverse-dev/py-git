@@ -30,6 +30,10 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("-s", action="store_true")
     p_cat.add_argument("object")
 
+    p_ls = sub.add_parser("ls-tree", help="List entries of a tree or commit object")
+    p_ls.add_argument("-r", "--recursive", action="store_true", help="Recurse into subtrees")
+    p_ls.add_argument("target", nargs="?", default="HEAD")
+
     p_add = sub.add_parser("add", help="Stage files into .git/index")
     p_add.add_argument("paths", nargs="+")
 
@@ -46,64 +50,85 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_checkout = sub.add_parser("checkout", help="Switch branch or restore commit tree")
     p_checkout.add_argument("-b", action="store_true")
+    p_checkout.add_argument("-f", "--force", action="store_true")
     p_checkout.add_argument("target")
 
-    p_tag = sub.add_parser("tag", help="Create lightweight or annotated tag")
+    p_tag = sub.add_parser("tag", help="List or create lightweight/annotated tags")
     p_tag.add_argument("-a", action="store_true")
+    p_tag.add_argument("-f", "--force", action="store_true")
     p_tag.add_argument("-m", "--message", default="")
-    p_tag.add_argument("name")
+    p_tag.add_argument("name", nargs="?")
 
+    sub.add_parser("show-ref", help="List references in local repository")
     sub.add_parser("diff", help="Show unified diff between index and worktree")
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "init":
-        repo = GitRepository.init(Path(args.path), default_branch=args.initial_branch)
-        print(f"Initialized empty Git repository in {repo.git_dir}")
-        return 0
+    try:
+        if args.command == "init":
+            repo = GitRepository.init(Path(args.path), default_branch=args.initial_branch)
+            print(f"Initialized empty Git repository in {repo.git_dir}")
+            return 0
 
-    repo = GitRepository.discover()
-    if args.command == "hash-object":
-        print(repo.hash_object(Path(args.file), obj_type=args.t, write=args.w))
-    elif args.command == "cat-file":
-        mode = "-t" if args.t else ("-s" if args.s else "-p")
-        print(repo.cat_file(args.object, mode=mode), end="" if mode == "-p" else "\n")
-    elif args.command == "add":
-        repo.add(args.paths)
-    elif args.command == "commit":
-        oid = repo.commit(args.message)
-        print(f"[{repo.active_branch_name()} {oid[:7]}] {args.message}")
-    elif args.command == "status":
-        st = repo.status()
-        print(f"On branch {st.branch}")
-        for p in st.staged_new:
-            print(f"  new file:   {p}")
-        for p in st.staged_modified:
-            print(f"  modified:   {p}")
-        for p in st.unstaged_modified:
-            print(f"  not staged: {p}")
-        for p in st.untracked:
-            print(f"  untracked:  {p}")
-    elif args.command == "log":
-        for oid, c in repo.log(max_count=args.max_count):
-            summary = c.message.splitlines()[0] if c.message else ""
-            print(f"{oid[:7]} {summary}")
-    elif args.command == "branch":
-        if args.name:
-            repo.create_branch(args.name)
-        else:
-            for name, is_cur in repo.list_branches():
-                prefix = "* " if is_cur else "  "
-                print(f"{prefix}{name}")
-    elif args.command == "checkout":
-        repo.checkout(args.target, create_branch=args.b)
-    elif args.command == "tag":
-        repo.create_tag(args.name, annotated=args.a, message=args.message)
-    elif args.command == "diff":
-        print(repo.diff_worktree(), end="")
-    return 0
+        repo = GitRepository.discover()
+        if args.command == "hash-object":
+            print(repo.hash_object(Path(args.file), obj_type=args.t, write=args.w))
+        elif args.command == "cat-file":
+            mode = "-t" if args.t else ("-s" if args.s else "-p")
+            print(repo.cat_file(args.object, mode=mode), end="" if mode == "-p" else "\n")
+        elif args.command == "ls-tree":
+            for mode_str, kind, sha1, path in repo.ls_tree(args.target, recursive=args.recursive):
+                print(f"{mode_str} {kind} {sha1}\t{path}")
+        elif args.command == "add":
+            repo.add(args.paths)
+        elif args.command == "commit":
+            oid = repo.commit(args.message)
+            print(f"[{repo.active_branch_name()} {oid[:7]}] {args.message}")
+        elif args.command == "status":
+            st = repo.status()
+            print(f"On branch {st.branch}")
+            for p in st.staged_new:
+                print(f"  new file:   {p}")
+            for p in st.staged_modified:
+                print(f"  modified:   {p}")
+            for p in st.staged_deleted:
+                print(f"  deleted:    {p}")
+            for p in st.unstaged_modified:
+                print(f"  not staged: {p}")
+            for p in st.unstaged_deleted:
+                print(f"  missing:    {p}")
+            for p in st.untracked:
+                print(f"  untracked:  {p}")
+        elif args.command == "log":
+            for oid, c in repo.log(max_count=args.max_count):
+                summary = c.message.splitlines()[0] if c.message else ""
+                print(f"{oid[:7]} {summary}")
+        elif args.command == "branch":
+            if args.name:
+                repo.create_branch(args.name)
+            else:
+                for name, is_cur in repo.list_branches():
+                    prefix = "* " if is_cur else "  "
+                    print(f"{prefix}{name}")
+        elif args.command == "checkout":
+            repo.checkout(args.target, create_branch=args.b, force=args.force)
+        elif args.command == "tag":
+            if args.name:
+                repo.create_tag(args.name, annotated=args.a, message=args.message, force=args.force)
+            else:
+                for tag_name in repo.list_tags():
+                    print(tag_name)
+        elif args.command == "show-ref":
+            for sha, ref_name in repo.show_ref():
+                print(f"{sha} {ref_name}")
+        elif args.command == "diff":
+            print(repo.diff_worktree(), end="")
+        return 0
+    except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

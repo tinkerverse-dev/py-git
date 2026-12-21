@@ -7,11 +7,46 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .index import GitIndex, IndexEntry
 from .object_store import ObjectStore, hash_raw_object
-from .objects import BlobObject, CommitObject, TagObject, TreeEntry, TreeObject
+from .objects import CommitObject, TagObject, TreeEntry, TreeObject
+
+FORBIDDEN_REF_CHARS = set(" ~^:?*[\\\x7f")
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    """Return True if resolved child path is equal to or inside resolved parent path."""
+    try:
+        return os.path.commonpath([str(child.resolve()), str(parent.resolve())]) == str(parent.resolve())
+    except ValueError:
+        return False
+
+
+def _validate_ref_name(name: str) -> str:
+    """Validate branch/tag reference name against Git ref-format rules and path traversal."""
+    if not name or name.startswith("/") or name.endswith("/") or name.endswith("."):
+        raise ValueError(f"Invalid reference name: {name!r}")
+    if ".." in name or "//" in name or "@{" in name or name == "@":
+        raise ValueError(f"Invalid reference name: {name!r}")
+    if any(ord(ch) < 32 or ch in FORBIDDEN_REF_CHARS for ch in name):
+        raise ValueError(f"Invalid reference name: {name!r}")
+    for part in name.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock") or part in {".", "..", ".git"}:
+            raise ValueError(f"Invalid reference component in {name!r}")
+    return name
+
+
+def _validate_rel_path(rel_path: str) -> str:
+    """Validate that a repository-relative path cannot traverse outside the worktree."""
+    norm = rel_path.replace("\\", "/")
+    if not norm or norm.startswith("/") or norm.endswith("/") or "\x00" in norm:
+        raise ValueError(f"Unsafe repository path: {rel_path!r}")
+    parts = norm.split("/")
+    if any(p in {"", ".", "..", ".git"} for p in parts):
+        raise ValueError(f"Unsafe repository path component: {rel_path!r}")
+    return norm
 
 
 @dataclass(frozen=True)
@@ -47,6 +82,7 @@ class GitRepository:
 
     @classmethod
     def init(cls, path: Path, default_branch: str = "main") -> "GitRepository":
+        _validate_ref_name(default_branch)
         worktree = path.resolve()
         git_dir = worktree / ".git"
         for sub in ("objects/info", "objects/pack", "refs/heads", "refs/tags"):
@@ -59,7 +95,7 @@ class GitRepository:
         return cls(worktree)
 
     @classmethod
-    def discover(cls, start: Path | None = None) -> "GitRepository":
+    def discover(cls, start: Optional[Path] = None) -> "GitRepository":
         curr = (start or Path.cwd()).resolve()
         while True:
             if (curr / ".git").is_dir():
@@ -73,10 +109,12 @@ class GitRepository:
         head_raw = (self.git_dir / "HEAD").read_text(encoding="utf-8").strip()
         if head_raw.startswith("ref: "):
             ref = head_raw[5:].strip()
-            ref_path = self.git_dir / ref
+            ref_path = (self.git_dir / ref).resolve()
+            if not _is_within(ref_path, self.git_dir):
+                raise ValueError(f"Unsafe HEAD symbolic reference: {ref!r}")
             sha = ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else None
             return ref, sha
-        return None, head_raw
+        return None, head_raw or None
 
     def head_commit_sha(self) -> Optional[str]:
         _, sha = self.current_head()
@@ -89,22 +127,29 @@ class GitRepository:
         return f"detached@{sha[:7]}" if sha else "detached"
 
     def resolve_ref(self, name: str) -> str:
+        if not name or not name.strip():
+            raise ValueError("Reference name must be non-empty")
+        name = name.strip()
         if name == "HEAD":
             sha = self.head_commit_sha()
             if not sha:
                 raise ValueError("HEAD does not point to any commit yet")
             return sha
-        for candidate in (
-            self.git_dir / name,
-            self.git_dir / "refs" / "heads" / name,
-            self.git_dir / "refs" / "tags" / name,
-        ):
-            if candidate.is_file():
-                oid = candidate.read_text(encoding="utf-8").strip()
-                obj_type, payload = self.store.read_raw(oid)
-                if obj_type == "tag":
-                    return TagObject.from_bytes(payload).object_sha
-                return oid
+        if ".." not in name and "\\" not in name and not name.startswith("/"):
+            for candidate in (
+                self.git_dir / name,
+                self.git_dir / "refs" / "heads" / name,
+                self.git_dir / "refs" / "tags" / name,
+            ):
+                resolved_cand = candidate.resolve()
+                if not _is_within(resolved_cand, self.git_dir):
+                    continue
+                if resolved_cand.is_file():
+                    oid = resolved_cand.read_text(encoding="utf-8").strip()
+                    obj_type, payload = self.store.read_raw(oid)
+                    if obj_type == "tag":
+                        return TagObject.from_bytes(payload).object_sha
+                    return oid
         return self.store.resolve_prefix(name)
 
     def hash_object(self, file_path: Path, obj_type: str = "blob", write: bool = True) -> str:
@@ -114,6 +159,8 @@ class GitRepository:
         return hash_raw_object(obj_type, raw)
 
     def cat_file(self, oid: str, mode: str = "-p") -> str:
+        if mode not in {"-p", "-t", "-s"}:
+            raise ValueError(f"Unsupported cat-file mode: {mode!r}")
         full_oid = self.resolve_ref(oid)
         obj_type, payload = self.store.read_raw(full_oid)
         if mode == "-t":
@@ -132,19 +179,66 @@ class GitRepository:
             return "\n".join(lines)
         return payload.decode("utf-8", errors="replace")
 
+    def ls_tree(self, target: str = "HEAD", recursive: bool = False) -> List[Tuple[str, str, str, str]]:
+        """List tree entries as (mode_6digit, kind, sha1, path) for a commit or tree ref."""
+        oid = self.resolve_ref(target)
+        obj_type, payload = self.store.read_raw(oid)
+        if obj_type == "commit":
+            tree_sha = CommitObject.from_bytes(payload).tree
+        elif obj_type == "tree":
+            tree_sha = oid
+        else:
+            raise ValueError(f"Target {target!r} is a {obj_type}, not a commit or tree")
+        return self._walk_tree(tree_sha, prefix="", recursive=recursive)
+
+    def _walk_tree(self, tree_sha: str, prefix: str, recursive: bool) -> List[Tuple[str, str, str, str]]:
+        obj_type, payload = self.store.read_raw(tree_sha)
+        if obj_type != "tree":
+            raise ValueError(f"Expected tree object, got {obj_type}")
+        tree = TreeObject.from_bytes(payload)
+        rows: List[Tuple[str, str, str, str]] = []
+        for entry in tree.entries:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            is_dir = entry.mode in {"40000", "040000"}
+            if is_dir and recursive:
+                rows.extend(self._walk_tree(entry.sha1, rel, recursive=True))
+            else:
+                kind = "tree" if is_dir else "blob"
+                rows.append((entry.mode.rjust(6, "0"), kind, entry.sha1, rel))
+        return rows
+
+    def show_ref(self) -> List[Tuple[str, str]]:
+        """Return all local branch and tag refs sorted as (sha1, full_ref_name)."""
+        refs_dir = self.git_dir / "refs"
+        if not refs_dir.is_dir():
+            return []
+        out: List[Tuple[str, str]] = []
+        for ref_file in sorted(refs_dir.rglob("*")):
+            if ref_file.is_file():
+                rel = "refs/" + ref_file.relative_to(refs_dir).as_posix()
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                out.append((sha, rel))
+        return out
+
     def _collect_worktree_files(self, rel_targets: List[str]) -> List[Path]:
         files: List[Path] = []
+        seen: Set[Path] = set()
         for target in rel_targets:
-            full = (self.worktree / target).resolve() if target != "." else self.worktree
-            if not str(full).startswith(str(self.worktree)):
+            full = self.worktree if target == "." else (self.worktree / target).resolve()
+            if not _is_within(full, self.worktree):
                 raise ValueError(f"Path outside worktree: {target}")
+            if full != self.worktree and ".git" in full.relative_to(self.worktree).parts:
+                raise ValueError(f"Refusing to stage path inside .git: {target}")
             if full.is_file():
-                files.append(full)
+                if full not in seen:
+                    seen.add(full)
+                    files.append(full)
             elif full.is_dir():
                 for item in sorted(full.rglob("*")):
                     if ".git" in item.relative_to(self.worktree).parts:
                         continue
-                    if item.is_file():
+                    if item.is_file() and item not in seen:
+                        seen.add(item)
                         files.append(item)
             else:
                 raise FileNotFoundError(f"Pathspec did not match any files: {target}")
@@ -169,11 +263,12 @@ class GitRepository:
         subdirs: Dict[str, Dict[str, Tuple[int, str]]] = {}
 
         for rel_path, val in mapping.items():
-            if "/" not in rel_path:
+            norm = _validate_rel_path(rel_path)
+            if "/" not in norm:
                 mode_int, sha1 = val
-                direct_entries.append(TreeEntry(mode=f"{mode_int:o}", name=rel_path, sha1=sha1))
+                direct_entries.append(TreeEntry(mode=f"{mode_int:o}", name=norm, sha1=sha1))
             else:
-                top, rest = rel_path.split("/", 1)
+                top, rest = norm.split("/", 1)
                 subdirs.setdefault(top, {})[rest] = val
 
         for dirname, submap in subdirs.items():
@@ -190,15 +285,17 @@ class GitRepository:
         tree = TreeObject.from_bytes(payload)
         out: Dict[str, Tuple[int, str]] = {}
         for entry in tree.entries:
-            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            rel = _validate_rel_path(f"{prefix}/{entry.name}" if prefix else entry.name)
             if entry.mode in {"40000", "040000"}:
                 out.update(self._flatten_tree(entry.sha1, rel))
             else:
                 out[rel] = (int(entry.mode, 8), entry.sha1)
         return out
 
-    def commit(self, message: str, author: str | None = None, committer: str | None = None) -> str:
+    def commit(self, message: str, author: Optional[str] = None, committer: Optional[str] = None) -> str:
         """Write index trees as a new CommitObject and advance current branch / HEAD."""
+        if not message or not message.strip():
+            raise ValueError("Commit message must be non-empty")
         index = GitIndex.load(self.index_path)
         entries = index.entries()
         if not entries:
@@ -220,7 +317,9 @@ class GitRepository:
         )
         commit_sha = self.store.write_raw("commit", commit_obj.to_bytes())
         if ref:
-            ref_path = self.git_dir / ref
+            ref_path = (self.git_dir / ref).resolve()
+            if not _is_within(ref_path, self.git_dir):
+                raise ValueError(f"Unsafe branch reference path: {ref!r}")
             ref_path.parent.mkdir(parents=True, exist_ok=True)
             ref_path.write_text(commit_sha + "\n", encoding="utf-8")
         else:
@@ -228,6 +327,8 @@ class GitRepository:
         return commit_sha
 
     def log(self, max_count: int = 20) -> List[Tuple[str, CommitObject]]:
+        if max_count < 0:
+            raise ValueError("max_count must be non-negative")
         sha = self.head_commit_sha()
         history: List[Tuple[str, CommitObject]] = []
         while sha and len(history) < max_count:
@@ -283,8 +384,12 @@ class GitRepository:
         )
 
     def create_branch(self, name: str, start_point: str = "HEAD") -> str:
+        _validate_ref_name(name)
         target = self.resolve_ref(start_point)
-        ref_path = self.git_dir / "refs" / "heads" / name
+        heads_dir = (self.git_dir / "refs" / "heads").resolve()
+        ref_path = (heads_dir / name).resolve()
+        if not _is_within(ref_path, heads_dir):
+            raise ValueError(f"Branch name escapes refs/heads: {name!r}")
         if ref_path.exists():
             raise FileExistsError(f"Branch already exists: {name}")
         ref_path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,7 +398,8 @@ class GitRepository:
 
     def list_branches(self) -> List[Tuple[str, bool]]:
         heads_dir = self.git_dir / "refs" / "heads"
-        active = self.active_branch_name()
+        ref, _ = self.current_head()
+        active = ref[len("refs/heads/") :] if (ref and ref.startswith("refs/heads/")) else None
         if not heads_dir.is_dir():
             return []
         names = sorted(
@@ -303,46 +409,117 @@ class GitRepository:
         )
         return [(n, n == active) for n in names]
 
-    def checkout(self, target: str, create_branch: bool = False) -> str:
-        if create_branch:
-            self.create_branch(target)
-        branch_ref = self.git_dir / "refs" / "heads" / target
-        if branch_ref.is_file():
-            commit_sha = branch_ref.read_text(encoding="utf-8").strip()
-            new_head = f"ref: refs/heads/{target}\n"
-        else:
-            commit_sha = self.resolve_ref(target)
-            new_head = commit_sha + "\n"
+    def list_tags(self) -> List[str]:
+        tags_dir = self.git_dir / "refs" / "tags"
+        if not tags_dir.is_dir():
+            return []
+        return sorted(
+            p.relative_to(tags_dir).as_posix()
+            for p in tags_dir.rglob("*")
+            if p.is_file()
+        )
 
-        _, c_payload = self.store.read_raw(commit_sha)
+    def _prune_empty_parents(self, path: Path) -> None:
+        curr = path.parent
+        while curr != self.worktree and _is_within(curr, self.worktree):
+            if curr == self.git_dir or ".git" in curr.relative_to(self.worktree).parts:
+                break
+            try:
+                curr.rmdir()
+            except OSError:
+                break
+            curr = curr.parent
+
+    def checkout(self, target: str, create_branch: bool = False, force: bool = False) -> str:
+        """Switch branch or detached commit, guarding uncommitted changes unless force=True."""
+        if create_branch:
+            commit_sha = self.create_branch(target)
+            new_head = f"ref: refs/heads/{target}\n"
+            if commit_sha == self.head_commit_sha():
+                (self.git_dir / "HEAD").write_text(new_head, encoding="utf-8")
+                return commit_sha
+        else:
+            branch_ref = (self.git_dir / "refs" / "heads" / target).resolve()
+            heads_dir = (self.git_dir / "refs" / "heads").resolve()
+            if _is_within(branch_ref, heads_dir) and branch_ref.is_file():
+                commit_sha = branch_ref.read_text(encoding="utf-8").strip()
+                new_head = f"ref: refs/heads/{target}\n"
+            else:
+                commit_sha = self.resolve_ref(target)
+                new_head = commit_sha + "\n"
+
+        obj_type, c_payload = self.store.read_raw(commit_sha)
+        if obj_type != "commit":
+            raise ValueError(f"Checkout target {target!r} is a {obj_type}, not a commit")
         target_tree = self._flatten_tree(CommitObject.from_bytes(c_payload).tree)
 
-        # Clean previously tracked files in index before writing target snapshot
+        materialized: List[Tuple[str, int, str, bytes]] = []
+        for rel_path, (mode, blob_sha) in sorted(target_tree.items()):
+            safe_rel = _validate_rel_path(rel_path)
+            dest = (self.worktree / safe_rel).resolve()
+            if not _is_within(dest, self.worktree) or ".git" in dest.relative_to(self.worktree).parts:
+                raise ValueError(f"Checkout path escapes worktree: {rel_path!r}")
+            b_type, blob_bytes = self.store.read_raw(blob_sha)
+            if b_type != "blob":
+                raise ValueError(f"Expected blob for {rel_path}, got {b_type}")
+            materialized.append((safe_rel, mode, blob_sha, blob_bytes))
+
+        if not force:
+            st = self.status()
+            if (
+                st.staged_new
+                or st.staged_modified
+                or st.staged_deleted
+                or st.unstaged_modified
+                or st.unstaged_deleted
+            ):
+                raise ValueError(
+                    "Working tree or index has uncommitted changes; commit or pass force=True"
+                )
+            for untracked_path in st.untracked:
+                if untracked_path in target_tree:
+                    raise ValueError(
+                        f"Untracked working tree file would be overwritten by checkout: {untracked_path}"
+                    )
+
         old_index = GitIndex.load(self.index_path)
         for entry in old_index.entries():
             old_file = self.worktree / entry.path
             if entry.path not in target_tree and old_file.is_file():
                 old_file.unlink()
+                self._prune_empty_parents(old_file)
 
         new_index = GitIndex()
-        for rel_path, (mode, blob_sha) in sorted(target_tree.items()):
-            obj_type, blob_bytes = self.store.read_raw(blob_sha)
-            if obj_type != "blob":
-                raise ValueError(f"Expected blob for {rel_path}, got {obj_type}")
+        for rel_path, mode, blob_sha, blob_bytes in materialized:
             dest = self.worktree / rel_path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(blob_bytes)
             if mode == 0o100755:
                 os.chmod(dest, 0o755)
+            else:
+                os.chmod(dest, 0o644)
             new_index.add(IndexEntry.from_stat(rel_path, dest.stat(), blob_sha))
 
         new_index.save(self.index_path)
         (self.git_dir / "HEAD").write_text(new_head, encoding="utf-8")
         return commit_sha
 
-    def create_tag(self, name: str, target: str = "HEAD", annotated: bool = False, message: str = "") -> str:
+    def create_tag(
+        self,
+        name: str,
+        target: str = "HEAD",
+        annotated: bool = False,
+        message: str = "",
+        force: bool = False,
+    ) -> str:
+        _validate_ref_name(name)
         target_sha = self.resolve_ref(target)
-        tag_path = self.git_dir / "refs" / "tags" / name
+        tags_dir = (self.git_dir / "refs" / "tags").resolve()
+        tag_path = (tags_dir / name).resolve()
+        if not _is_within(tag_path, tags_dir):
+            raise ValueError(f"Tag name escapes refs/tags: {name!r}")
+        if tag_path.exists() and not force:
+            raise FileExistsError(f"Tag already exists: {name}")
         tag_path.parent.mkdir(parents=True, exist_ok=True)
         if not annotated:
             tag_path.write_text(target_sha + "\n", encoding="utf-8")

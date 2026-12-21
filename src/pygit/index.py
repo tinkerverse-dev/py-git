@@ -8,12 +8,23 @@ import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
+from .object_store import is_valid_sha1
 
 DIRC_SIGNATURE = b"DIRC"
 DIRC_VERSION = 2
 ENTRY_HEADER_STRUCT = struct.Struct(">IIIIIIIIII20sH")
+
+
+def _validate_index_path(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    if not norm or norm.startswith("/") or norm.endswith("/") or "\x00" in norm:
+        raise ValueError(f"Invalid index path: {rel_path!r}")
+    parts = norm.split("/")
+    if any(p in {"", ".", "..", ".git"} for p in parts):
+        raise ValueError(f"Unsafe index path component: {rel_path!r}")
+    return norm
 
 
 @dataclass
@@ -36,8 +47,11 @@ class IndexEntry:
 
     @classmethod
     def from_stat(cls, rel_path: str, st: os.stat_result, sha1: str) -> "IndexEntry":
+        norm_path = _validate_index_path(rel_path)
+        if not is_valid_sha1(sha1):
+            raise ValueError(f"Invalid SHA-1 for index entry: {sha1!r}")
         git_mode = 0o100755 if (st.st_mode & stat.S_IXUSR) else 0o100644
-        name_len = min(len(rel_path.encode("utf-8")), 0x0FFF)
+        name_len = min(len(norm_path.encode("utf-8")), 0x0FFF)
         return cls(
             ctime_s=int(st.st_ctime) & 0xFFFFFFFF,
             ctime_ns=int(getattr(st, "st_ctime_ns", 0) % 1_000_000_000),
@@ -51,48 +65,57 @@ class IndexEntry:
             file_size=int(st.st_size) & 0xFFFFFFFF,
             sha1=sha1.lower(),
             flags=name_len,
-            path=rel_path.replace("\\", "/"),
+            path=norm_path,
         )
 
 
 class GitIndex:
     """In-memory representation of Git DIRC v2 staging area."""
 
-    def __init__(self, entries: List[IndexEntry] | None = None) -> None:
+    def __init__(self, entries: Optional[List[IndexEntry]] = None) -> None:
         self._entries: Dict[str, IndexEntry] = {}
         if entries:
             for item in entries:
-                self._entries[item.path] = item
+                self.add(item)
 
     def add(self, entry: IndexEntry) -> None:
-        self._entries[entry.path] = entry
+        norm = _validate_index_path(entry.path)
+        if not is_valid_sha1(entry.sha1):
+            raise ValueError(f"Invalid SHA-1 in index entry: {entry.sha1!r}")
+        entry.path = norm
+        entry.sha1 = entry.sha1.lower()
+        self._entries[norm] = entry
 
     def remove(self, rel_path: str) -> None:
         self._entries.pop(rel_path.replace("\\", "/"), None)
 
-    def get(self, rel_path: str) -> IndexEntry | None:
+    def get(self, rel_path: str) -> Optional[IndexEntry]:
         return self._entries.get(rel_path.replace("\\", "/"))
 
     def entries(self) -> List[IndexEntry]:
-        return [self._entries[k] for k in sorted(self._entries)]
+        # Canonical Git index sorting compares UTF-8 path byte sequences.
+        return [self._entries[k] for k in sorted(self._entries, key=lambda s: s.encode("utf-8"))]
 
     def to_bytes(self) -> bytes:
         ordered = self.entries()
         parts: List[bytes] = [struct.pack(">4sII", DIRC_SIGNATURE, DIRC_VERSION, len(ordered))]
         for entry in ordered:
-            name_bytes = entry.path.encode("utf-8")
+            norm = _validate_index_path(entry.path)
+            if not is_valid_sha1(entry.sha1):
+                raise ValueError(f"Invalid SHA-1 in index entry: {entry.sha1!r}")
+            name_bytes = norm.encode("utf-8")
             flags = min(len(name_bytes), 0x0FFF) | (entry.flags & 0xF000)
             fixed = ENTRY_HEADER_STRUCT.pack(
-                entry.ctime_s,
-                entry.ctime_ns,
-                entry.mtime_s,
-                entry.mtime_ns,
-                entry.dev,
-                entry.ino,
-                entry.mode,
-                entry.uid,
-                entry.gid,
-                entry.file_size,
+                entry.ctime_s & 0xFFFFFFFF,
+                entry.ctime_ns & 0xFFFFFFFF,
+                entry.mtime_s & 0xFFFFFFFF,
+                entry.mtime_ns & 0xFFFFFFFF,
+                entry.dev & 0xFFFFFFFF,
+                entry.ino & 0xFFFFFFFF,
+                entry.mode & 0xFFFFFFFF,
+                entry.uid & 0xFFFFFFFF,
+                entry.gid & 0xFFFFFFFF,
+                entry.file_size & 0xFFFFFFFF,
                 bytes.fromhex(entry.sha1),
                 flags,
             )
@@ -116,20 +139,31 @@ class GitIndex:
             raise ValueError(f"Unsupported DIRC version: {version}")
 
         pos = 12
+        body_len = len(body)
         parsed: List[IndexEntry] = []
         for _ in range(count):
             entry_start = pos
+            if pos + ENTRY_HEADER_STRUCT.size > body_len:
+                raise ValueError("Corrupt Git index: truncated entry header")
             fields = ENTRY_HEADER_STRUCT.unpack_from(body, pos)
             pos += ENTRY_HEADER_STRUCT.size
             if version == 3 and (fields[11] & 0x4000):
-                pos += 2  # skip v3 extended flags if present
+                if pos + 2 > body_len:
+                    raise ValueError("Corrupt Git index: truncated v3 extended flags")
+                pos += 2
             nul = body.find(b"\x00", pos)
             if nul < 0:
                 raise ValueError("Corrupt Git index: missing NUL terminator for entry path")
-            rel_path = body[pos:nul].decode("utf-8")
+            try:
+                rel_path = _validate_index_path(body[pos:nul].decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise ValueError("Corrupt Git index: invalid UTF-8 entry path") from exc
             entry_len = (nul + 1) - entry_start
             pad = (8 - (entry_len % 8)) % 8
-            pos = nul + 1 + pad
+            next_pos = nul + 1 + pad
+            if next_pos > body_len:
+                raise ValueError("Corrupt Git index: truncated entry padding")
+            pos = next_pos
             parsed.append(
                 IndexEntry(
                     ctime_s=fields[0],
@@ -157,4 +191,11 @@ class GitIndex:
 
     def save(self, index_path: Path) -> None:
         index_path.parent.mkdir(parents=True, exist_ok=True)
-        index_path.write_bytes(self.to_bytes())
+        tmp = index_path.parent / f".{index_path.name}.{os.getpid()}.tmp"
+        try:
+            tmp.write_bytes(self.to_bytes())
+            tmp.replace(index_path)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
