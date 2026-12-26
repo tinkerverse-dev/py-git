@@ -1,5 +1,8 @@
 # py-git
 
+[![CI](https://github.com/tinkerverse-dev/py-git/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/py-git/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A clean-room implementation of Git core internals in pure Python 3.11 using only the standard library.
 
 The repository exposes Git's content-addressable loose object store, binary DIRC v2 index format, commit/tree DAG traversal, and branch/tag workflow in readable modules that interoperate directly with the system `git` binary and pass `git fsck --full --strict`.
